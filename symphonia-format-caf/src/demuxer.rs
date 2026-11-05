@@ -99,7 +99,9 @@ impl FormatReader for CafReader<'_> {
         match &mut self.packet_info {
             PacketInfo::FixedAudioPacket { bytes_per_packet, frames_per_packet, start_pts } => {
                 let pos = self.reader.pos();
-                let data_pos = pos - self.data_start_pos;
+                let data_pos = pos
+                    .checked_sub(self.data_start_pos)
+                    .ok_or(Error::DecodeError("caf: packet position precedes audio data"))?;
 
                 let bytes_per_packet = u64::from(bytes_per_packet.get());
                 let frames_per_packet = u64::from(frames_per_packet.get());
@@ -232,9 +234,12 @@ impl FormatReader for CafReader<'_> {
                 // frame per packet so the duration from start must be converted from frames to
                 // packets by dividing by frames-per-packet. This is lossless since we're aligned
                 // to a multiple of frames-per-packet in all cases.
-                let seek_pos = self.data_start_pos
-                    + u64::from(bytes_per_packet.get()) * dur_from_start.get()
-                        / if is_uncompressed { 1 } else { frames_per_packet };
+                let packet_index =
+                    dur_from_start.get() / if is_uncompressed { 1 } else { frames_per_packet };
+                let seek_pos = packet_index
+                    .checked_mul(u64::from(bytes_per_packet.get()))
+                    .and_then(|offset| self.data_start_pos.checked_add(offset))
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
                 if self.reader.is_seekable() {
                     self.reader.seek(SeekFrom::Start(seek_pos))?;
@@ -279,7 +284,10 @@ impl FormatReader for CafReader<'_> {
                 let seek_packet_index = packet_after_ts.saturating_sub(1);
                 let seek_packet = &packets[seek_packet_index];
 
-                let seek_pos = self.data_start_pos + seek_packet.data_offset;
+                let seek_pos = self
+                    .data_start_pos
+                    .checked_add(seek_packet.data_offset)
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
                 if self.reader.is_seekable() {
                     self.reader.seek(SeekFrom::Start(seek_pos))?;
@@ -386,11 +394,16 @@ impl<'s> CafReader<'s> {
         desc: &AudioDescription,
         codec_params: &mut AudioCodecParameters,
     ) -> Result<()> {
+        let bits_per_packet = desc
+            .bytes_per_packet
+            .checked_mul(8)
+            .ok_or(Error::DecodeError("caf: coded sample width overflow"))?;
+
         codec_params
             .for_codec(desc.codec_id()?)
             .with_sample_rate(desc.sample_rate as u32)
             .with_bits_per_sample(desc.bits_per_channel)
-            .with_bits_per_coded_sample((desc.bytes_per_packet * 8) / desc.channels_per_frame);
+            .with_bits_per_coded_sample(bits_per_packet / desc.channels_per_frame);
 
         // TODO: Bits per sample and bits per coded sample are wrong for compressed.
 
@@ -481,7 +494,8 @@ impl<'s> CafReader<'s> {
                         {
                             num_frames = Some(
                                 (data_len / u64::from(bytes_per_packet.get()))
-                                    * u64::from(frames_per_packet.get()),
+                                    .checked_mul(u64::from(frames_per_packet.get()))
+                                    .ok_or(Error::Unsupported("track too long"))?,
                             );
                         }
                     }
