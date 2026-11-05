@@ -642,6 +642,61 @@ mod tests {
         Ok(())
     }
 
+    fn packet_table(sizes: &[u64], frames_per_packet: u32) -> Result<PacketTable> {
+        let desc = AudioDescription {
+            sample_rate: 8000.0,
+            format_id: AudioDescriptionFormatId::LinearPCM {
+                floating_point: false,
+                little_endian: false,
+            },
+            bytes_per_packet: 0,
+            frames_per_packet,
+            channels_per_frame: 1,
+            bits_per_channel: 16,
+        };
+        let mut bytes = Vec::from((sizes.len() as i64).to_be_bytes());
+        bytes.extend_from_slice(&(sizes.len() as i64).to_be_bytes());
+        bytes.extend_from_slice(&[0; 8]);
+        for &size in sizes {
+            let mut encoded = [0u8; 9];
+            let mut remaining = size;
+            let mut start = 8;
+            encoded[start] = (remaining & 0x7f) as u8;
+            remaining >>= 7;
+            while remaining != 0 {
+                start -= 1;
+                encoded[start] = ((remaining & 0x7f) as u8) | 0x80;
+                remaining >>= 7;
+            }
+            bytes.extend_from_slice(&encoded[start..]);
+            if frames_per_packet == 0 {
+                bytes.push(1);
+            }
+        }
+        let chunk_size = bytes.len() as i64;
+        let mut source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        PacketTable::read(&mut source, &Some(desc), chunk_size)
+    }
+
+    #[test]
+    fn packet_offsets_at_limit() -> Result<()> {
+        for frames_per_packet in [0, 1] {
+            let table = packet_table(&[i64::MAX as u64, i64::MAX as u64, 1, 0], frames_per_packet)?;
+            assert_eq!(table.packets[3].data_offset, u64::MAX);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packet_offsets_overflow() {
+        for frames_per_packet in [0, 1] {
+            assert!(matches!(
+                packet_table(&[i64::MAX as u64; 3], frames_per_packet),
+                Err(Error::DecodeError(_))
+            ));
+        }
+    }
+
     #[test]
     fn unterminated_variable_length_integer() {
         let cursor = Cursor::new(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);

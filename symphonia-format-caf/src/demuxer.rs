@@ -584,3 +584,171 @@ impl<'s> CafReader<'s> {
         Ok(track)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn pcm_file(bytes_per_packet: u32, frames_per_packet: u32) -> Vec<u8> {
+        let mut file = Vec::from(*b"caff\0\x01\0\0desc");
+        file.extend_from_slice(&32i64.to_be_bytes());
+        file.extend_from_slice(&8000f64.to_be_bytes());
+        file.extend_from_slice(b"lpcm");
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.extend_from_slice(&bytes_per_packet.to_be_bytes());
+        file.extend_from_slice(&frames_per_packet.to_be_bytes());
+        file.extend_from_slice(&1u32.to_be_bytes());
+        file.extend_from_slice(&16u32.to_be_bytes());
+        file.extend_from_slice(b"data");
+        file.extend_from_slice(&8i64.to_be_bytes());
+        file.extend_from_slice(&[0; 8]);
+        file
+    }
+
+    fn open(bytes: Vec<u8>) -> Result<CafReader<'static>> {
+        let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        CafReader::try_new(source, Default::default())
+    }
+
+    #[test]
+    fn coded_sample_bits_at_limit() -> Result<()> {
+        let reader = open(pcm_file(u32::MAX / 8, 1))?;
+        let params = reader.tracks[0].codec_params.as_ref().expect("codec parameters");
+        assert_eq!(
+            params.audio().expect("audio parameters").bits_per_coded_sample,
+            Some(u32::MAX / 8 * 8)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coded_sample_bits_overflow() {
+        for bytes_per_packet in [u32::MAX / 8 + 1, 3_758_096_130, u32::MAX] {
+            assert!(matches!(open(pcm_file(bytes_per_packet, 1)), Err(Error::DecodeError(_))));
+        }
+    }
+
+    #[test]
+    fn fixed_packet_position_before_data() -> Result<()> {
+        let mut reader = open(pcm_file(2, 1))?;
+        reader.reader.seek(SeekFrom::Start(0))?;
+        assert!(matches!(reader.next_packet(), Err(Error::DecodeError(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_packet_seek_overflow() -> Result<()> {
+        let mut reader = open(pcm_file(3, 1))?;
+        reader.tracks[0].num_frames = None;
+        let result = reader.seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp { ts: Timestamp::new(i64::MAX), track_id: 0 },
+        );
+        assert!(matches!(result, Err(Error::SeekError(SeekErrorKind::OutOfRange))));
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_packet_seek_divides_before_multiplying() -> Result<()> {
+        let mut reader = open(pcm_file(2, 1))?;
+        reader.tracks[0].num_frames = None;
+        reader.packet_info = PacketInfo::FixedAudioPacket {
+            bytes_per_packet: NonZero::new(8).expect("nonzero"),
+            frames_per_packet: NonZero::new(4).expect("nonzero"),
+            start_pts: Timestamp::new(0),
+        };
+        let ts = Timestamp::new(i64::MAX / 2);
+        let seeked = reader.seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id: 0 })?;
+        assert_eq!(seeked.actual_ts, Timestamp::new(ts.get() / 4 * 4));
+        Ok(())
+    }
+
+    #[test]
+    fn variable_packet_seek_overflow() -> Result<()> {
+        let mut reader = open(pcm_file(2, 1))?;
+        reader.packet_info = PacketInfo::VariableAudioPacket {
+            packets: vec![CafPacket {
+                data_offset: u64::MAX,
+                start_frame: Timestamp::new(0),
+                frames: Duration::new(1),
+                size: 0,
+            }],
+            current_packet_index: 0,
+        };
+        let result = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(1), track_id: 0 });
+        assert!(matches!(result, Err(Error::SeekError(SeekErrorKind::OutOfRange))));
+        Ok(())
+    }
+
+    struct SparseData {
+        header: Cursor<Vec<u8>>,
+        len: u64,
+    }
+
+    impl std::io::Read for SparseData {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.header.position() < self.header.get_ref().len() as u64 {
+                return std::io::Read::read(&mut self.header, buf);
+            }
+            let count =
+                self.len.saturating_sub(self.header.position()).min(buf.len() as u64) as usize;
+            buf[..count].fill(0);
+            self.header.set_position(self.header.position() + count as u64);
+            Ok(count)
+        }
+    }
+
+    impl Seek for SparseData {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.header.seek(pos)
+        }
+    }
+
+    impl MediaSource for SparseData {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.len)
+        }
+    }
+
+    fn sparse_data(frames_per_packet: u32) -> Result<CafReader<'static>> {
+        let mut header = pcm_file(1, frames_per_packet);
+        header[56..64].copy_from_slice(&i64::MAX.to_be_bytes());
+        header.truncate(68);
+        let source = SparseData { header: Cursor::new(header), len: 68 + (i64::MAX as u64 - 4) };
+        CafReader::try_new(
+            MediaSourceStream::new(Box::new(source), Default::default()),
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn data_frame_count_at_limit() -> Result<()> {
+        let reader = sparse_data(2)?;
+        assert_eq!(reader.tracks[0].num_frames, Some((i64::MAX as u64 - 4) * 2));
+        Ok(())
+    }
+
+    #[test]
+    fn data_frame_count_overflow() {
+        assert!(matches!(sparse_data(3), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn pcm_packets_and_seek() -> Result<()> {
+        let mut reader = open(pcm_file(2, 1))?;
+        assert_eq!(reader.tracks[0].num_frames, Some(2));
+        let packet = reader.next_packet()?.expect("PCM packet");
+        assert_eq!(&*packet.data, &[0; 4]);
+        assert!(reader.next_packet()?.is_none());
+        reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(0), track_id: 0 })?;
+        assert!(reader.next_packet()?.is_some());
+        Ok(())
+    }
+}

@@ -712,6 +712,34 @@ fn test_fix_channel_mask() {
     assert_eq!(fix_wave_channel_mask(0xFFFFFFFF, 8), 0b11111111);
 }
 
+#[test]
+fn test_extensible_channel_mask_boundaries() {
+    use symphonia_core::io::BufReader;
+
+    for (num_channels, channel_mask, valid) in [
+        (18u16, 0u32, true),
+        (2, 1 << 16, true),
+        (32, 0, false),
+        (33, 0, false),
+        (u16::MAX, 0, false),
+        (2, 1 << 31, false),
+    ] {
+        let mut extension = Vec::from(22u16.to_le_bytes());
+        extension.extend_from_slice(&16u16.to_le_bytes());
+        extension.extend_from_slice(&channel_mask.to_le_bytes());
+        extension
+            .extend_from_slice(&[1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+        let mut reader = BufReader::new(&extension);
+        let result = WaveFormatChunk::read_ext_fmt(&mut reader, 16, num_channels, 40);
+        if valid {
+            assert!(result.is_ok());
+        }
+        else {
+            assert!(matches!(result, Err(Error::Unsupported(_))));
+        }
+    }
+}
+
 /// Map a WAVE channel count to a set of channels.
 fn map_wave_channel_count(count: u16) -> Result<Channels> {
     // There must be atleast one channel.
