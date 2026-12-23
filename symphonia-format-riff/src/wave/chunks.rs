@@ -97,9 +97,9 @@ impl WaveFormatChunk {
 
         // Block align is redundant for this format, but ideally it should be set correctly. Log if
         // it's incorrect.
-        let expected_block_align = num_channels * (bits_per_sample / 8);
+        let expected_block_align = u32::from(num_channels) * u32::from(bits_per_sample / 8);
 
-        if block_align != expected_block_align {
+        if u32::from(block_align) != expected_block_align {
             info!("fmt_pcm expected block align of {}, got {}", expected_block_align, block_align);
         }
 
@@ -746,6 +746,22 @@ fn test_extensible_channel_mask_boundaries() {
         else {
             assert!(matches!(result, Err(Error::Unsupported(_))));
         }
+    }
+}
+
+#[test]
+fn test_pcm_block_align_boundaries() {
+    use symphonia_core::io::BufReader;
+
+    // The frame width of a malformed PCM format may not fit in 16 bits. The channel count is only
+    // rejected after the block align is checked, so checking the block align must not overflow.
+    for (num_channels, bits_per_sample) in
+        [(u16::MAX / 2, 16u16), (u16::MAX / 2 + 1, 16), (u16::MAX, 8), (u16::MAX, 32)]
+    {
+        let mut reader = BufReader::new(&[]);
+        let result =
+            WaveFormatChunk::read_pcm_fmt(&mut reader, 2, bits_per_sample, num_channels, 16);
+        assert!(matches!(result, Err(Error::DecodeError(_))));
     }
 }
 
