@@ -137,6 +137,32 @@ impl Fragment {
         crc_match
     }
 
+    /// Returns the length of the frame at the start of the fragment if it is the last frame of the
+    /// stream. Data after the audio, such as an ID3v1 tag, is part of the last fragment because no
+    /// other frame header ends it.
+    fn last_frame_len(&self, stream_info: &StreamInfo) -> Option<usize> {
+        let sync = calc_sync_info(stream_info, &self.parse_header()?);
+
+        if stream_info.n_samples != Some(sync.ts + u64::from(sync.dur)) {
+            return None;
+        }
+
+        // The CRC16 of a frame including its footer is 0. More than one length may match by chance.
+        // Use the greatest one, because the decoder ignores excess data, but it needs the whole frame.
+        let mut crc16 = Crc16Ansi::new(0);
+        let mut len = None;
+
+        for (i, byte) in self.data.iter().enumerate() {
+            crc16.process_byte(*byte);
+
+            if crc16.crc() == 0 {
+                len = Some(i + 1);
+            }
+        }
+
+        len
+    }
+
     /// Parse the frame header from the fragment.
     fn parse_header(&self) -> Option<FrameHeader> {
         let mut reader = BufReader::new(&self.data);
@@ -257,6 +283,10 @@ impl PacketBuilder {
                 data.extend_from_slice(&frag.data);
 
                 (self.frags[i].parse_header()?, data.into_boxed_slice())
+            }
+            else if let Some(len) = frag.last_frame_len(stream_info) {
+                // The last frame of the stream is followed by data that isn't audio.
+                (frag.parse_header()?, frag.data[..len].into())
             }
             else {
                 // A range of fragments has not been found that forms a packet.
@@ -681,4 +711,68 @@ fn scan_for_sync_preamble(buf: &[u8]) -> Option<(usize, u16)> {
 
     // No preamble found.
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use symphonia_core::audio::layouts;
+    use symphonia_core::checksum::Crc8Ccitt;
+    use symphonia_core::io::{MediaSourceStream, MediaSourceStreamOptions};
+
+    const BLOCK_LEN: u16 = 192;
+
+    /// Returns a frame with a constant mono subframe.
+    fn frame(number: u8, value: i16) -> Vec<u8> {
+        // Block length code 1 is 192 samples. The sample rate and the bits per sample are those of
+        // the stream information.
+        let mut buf = vec![0xff, 0xf8, 0x10, 0x00, number];
+        let mut crc8 = Crc8Ccitt::new(0);
+        crc8.process_buf_bytes(&buf);
+        buf.extend([crc8.crc(), 0x00]);
+        buf.extend(value.to_be_bytes());
+        let mut crc16 = Crc16Ansi::new(0);
+        crc16.process_buf_bytes(&buf);
+        buf.extend(crc16.crc().to_be_bytes());
+        buf
+    }
+
+    /// Returns the timestamps and the lengths of the packets in a stream that states two frames.
+    fn parse(stream: Vec<u8>) -> Vec<(i64, usize)> {
+        let mut parser = PacketParser::default();
+        parser.reset(StreamInfo {
+            block_len_min: BLOCK_LEN,
+            block_len_max: BLOCK_LEN,
+            sample_rate: 44_100,
+            channels: layouts::CHANNEL_LAYOUT_MONO,
+            bits_per_sample: 16,
+            n_samples: Some(2 * u64::from(BLOCK_LEN)),
+            ..Default::default()
+        });
+        let source = Box::new(Cursor::new(stream));
+        let mut reader = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
+        let mut packets = Vec::new();
+        while let Ok(Some(packet)) = parser.parse(&mut reader) {
+            packets.push((packet.pts.get(), packet.data.len()));
+        }
+        packets
+    }
+
+    #[test]
+    fn verify_data_after_last_frame() {
+        let frames = [frame(0, 100), frame(1, 200)].concat();
+        let expected = vec![(0, 11), (192, 11)];
+        assert_eq!(parse(frames.clone()), expected);
+
+        let id3v1 = [b"TAG".as_slice(), &[b' '; 125]].concat();
+        assert_eq!(parse([frames, id3v1].concat()), expected);
+    }
+
+    #[test]
+    fn verify_incomplete_last_frame() {
+        let mut frames = [frame(0, 100), frame(1, 200)].concat();
+        frames.pop();
+        assert_eq!(parse(frames), vec![(0, 11)]);
+    }
 }
