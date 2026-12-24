@@ -222,9 +222,17 @@ impl<'s> AiffReader<'s> {
         let mut track = Track::new(0);
         track.with_codec_params(CodecParameters::Audio(codec_params));
 
+        // The sound data chunk may be longer than the audio frames stated by the common chunk. The
+        // excess is not audio.
+        let stated_data_len = u64::from(comm.num_sample_frames)
+            .div_ceil(packet_info.frames_per_block.get())
+            * packet_info.block_size.get();
+
+        let data_len = ssnd.len.map(|len| u64::from(len).min(stated_data_len));
+
         // Append sound data chunk fields to track.
-        if let Some(data_len) = ssnd.len {
-            append_data_params(&mut track, u64::from(data_len), &packet_info);
+        if let Some(data_len) = data_len {
+            append_data_params(&mut track, data_len, &packet_info);
         }
 
         Ok(AiffReader {
@@ -236,7 +244,7 @@ impl<'s> AiffReader<'s> {
             metadata,
             packet_info,
             data_start_pos: ssnd.data_start_pos,
-            data_end_pos: ssnd.len.map(|data_len| ssnd.data_start_pos + u64::from(data_len)),
+            data_end_pos: data_len.map(|data_len| ssnd.data_start_pos + data_len),
         })
     }
 }
@@ -471,5 +479,60 @@ impl FormatReader for AiffReader<'_> {
         Self: 's,
     {
         self.reader
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::formats::{FormatOptions, FormatReader};
+    use symphonia_core::io::MediaSourceStream;
+
+    use super::AiffReader;
+
+    /// Returns a mono 16-bit AIFF with a common chunk that states `num_sample_frames`, and sound
+    /// data for `num_data_frames`.
+    fn aiff(num_sample_frames: u32, num_data_frames: u32) -> Vec<u8> {
+        let data_len = num_data_frames * 2;
+
+        let mut file = b"FORM".to_vec();
+        file.extend((4 + 26 + 16 + data_len).to_be_bytes());
+        file.extend(b"AIFFCOMM");
+        file.extend(18_u32.to_be_bytes());
+        file.extend(1_u16.to_be_bytes());
+        file.extend(num_sample_frames.to_be_bytes());
+        file.extend(16_u16.to_be_bytes());
+        // 44100 as an 80-bit extended precision number.
+        file.extend([0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
+        file.extend(b"SSND");
+        file.extend((8 + data_len).to_be_bytes());
+        file.extend([0; 8]);
+        file.resize(file.len() + data_len as usize, 1);
+        file
+    }
+
+    /// Returns the number of frames of the track, and the number of frames in its packets.
+    fn count_frames(file: Vec<u8>) -> (Option<u64>, u64) {
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        let mut reader = AiffReader::try_new(mss, FormatOptions::default()).unwrap();
+
+        let mut num_bytes = 0;
+        while let Some(packet) = reader.next_packet().unwrap() {
+            num_bytes += packet.data.len() as u64;
+        }
+
+        (reader.tracks()[0].num_frames, num_bytes / 2)
+    }
+
+    #[test]
+    fn verify_num_frames_is_limited_by_both_chunks() {
+        assert_eq!(count_frames(aiff(5000, 5000)), (Some(5000), 5000));
+        // The sound data beyond the stated number of frames isn't audio.
+        assert_eq!(count_frames(aiff(2500, 5000)), (Some(2500), 2500));
+        assert_eq!(count_frames(aiff(0, 5000)), (Some(0), 0));
+        // The sound data can't have more frames than its length allows.
+        assert_eq!(count_frames(aiff(9000, 5000)), (Some(5000), 5000));
+        assert_eq!(count_frames(aiff(u32::MAX, 5000)), (Some(5000), 5000));
     }
 }
